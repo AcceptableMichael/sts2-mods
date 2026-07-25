@@ -25,20 +25,17 @@ public static class QuickPlayAgainButtonPatch
     private const string ConnectedMeta = "QuickPlayAgainConnected";
     private const float HorizontalOffset = 320f;
 
-    private static readonly string[] InheritedDelegateFields =
-    [
-        "backing_Released",
-        "backing_Focused",
-        "backing_Unfocused",
-        "backing_MouseReleased",
-        "backing_MousePressed",
-    ];
-
     // Exclude DuplicateFlags.Signals so we don't inherit the main menu button's click handler.
     private const int DuplicateWithoutSignals = (int)(
         Node.DuplicateFlags.Groups |
         Node.DuplicateFlags.Scripts |
         Node.DuplicateFlags.UseInstantiation);
+
+    private static readonly MethodInfo? UnregisterHotkeysMethod = AccessTools.Method(
+        typeof(NButton),
+        "UnregisterHotkeys");
+
+    private static bool _playAgainInProgress;
 
     [HarmonyPatch(typeof(NGameOverScreen), "_Ready")]
     public static class GameOverReadyPatch
@@ -60,6 +57,9 @@ public static class QuickPlayAgainButtonPatch
         {
             if (__instance.Name == ButtonName)
             {
+                // Play Again must not take MegaInput.select — NHotkeyManager only fires the
+                // last registered binding, which would steal confirm from Main Menu.
+                UnregisterHotkeysMethod?.Invoke(__instance, null);
                 return;
             }
 
@@ -89,6 +89,23 @@ public static class QuickPlayAgainButtonPatch
         }
     }
 
+    // Hook OnRelease directly: duplicated nodes can fail to deliver Connect/Released reliably
+    // after recent Godot/game updates, while OnRelease still runs from OnReleaseHandler/ForceClick.
+    [HarmonyPatch(typeof(NClickableControl), "OnRelease")]
+    public static class ClickableReleasePatch
+    {
+        [HarmonyPostfix]
+        private static void HandlePlayAgainRelease(NClickableControl __instance)
+        {
+            if (__instance.Name != ButtonName || __instance is not NReturnToMainMenuButton)
+            {
+                return;
+            }
+
+            OnPlayAgainButtonReleased(__instance);
+        }
+    }
+
     private static NReturnToMainMenuButton EnsurePlayAgainButton(
         NReturnToMainMenuButton mainMenuButton,
         Control uiNode)
@@ -113,22 +130,13 @@ public static class QuickPlayAgainButtonPatch
             MainFile.Logger.Info("Added Play again button to game over screen");
         }
 
-        ResetDuplicatedClickState(playAgainButton);
-        EnsureReleasedHandler(playAgainButton);
+        // Drop any Released connections copied from the main menu button; click handling is via Harmony.
+        ClearSignalConnections(playAgainButton, NClickableControl.SignalName.Released);
+        SetPrivateField(playAgainButton, "backing_Released", null);
+        SetPrivateField(playAgainButton, "_isPressed", false);
+        playAgainButton.RemoveMeta(ConnectedMeta);
+        UnregisterHotkeysMethod?.Invoke(playAgainButton, null);
         return playAgainButton;
-    }
-
-    private static void ResetDuplicatedClickState(NReturnToMainMenuButton button)
-    {
-        ClearSignalConnections(button, NClickableControl.SignalName.Released);
-
-        foreach (var fieldName in InheritedDelegateFields)
-        {
-            SetPrivateField(button, fieldName, null);
-        }
-
-        SetPrivateField(button, "_isPressed", false);
-        button.RemoveMeta(ConnectedMeta);
     }
 
     private static void ClearSignalConnections(NClickableControl button, StringName signalName)
@@ -158,27 +166,14 @@ public static class QuickPlayAgainButtonPatch
         button.Position = showPosition;
     }
 
-    private static void EnsureReleasedHandler(NReturnToMainMenuButton button)
+    private static void OnPlayAgainButtonReleased(NClickableControl button)
     {
-        if (button.HasMeta(ConnectedMeta))
+        if (_playAgainInProgress)
         {
             return;
         }
 
-        button.Connect(
-            NClickableControl.SignalName.Released,
-            Callable.From<NButton>(OnPlayAgainButtonReleased));
-        button.SetMeta(ConnectedMeta, true);
-    }
-
-    private static void OnPlayAgainButtonReleased(NButton _)
-    {
-        if (_.Name != ButtonName)
-        {
-            return;
-        }
-
-        var screen = FindGameOverScreen(_);
+        var screen = FindGameOverScreen(button);
         if (screen == null)
         {
             MainFile.Logger.Info("Play Again clicked but game over screen was not found");
@@ -207,6 +202,8 @@ public static class QuickPlayAgainButtonPatch
                 return;
             }
 
+            _playAgainInProgress = true;
+
             if (RunManager.Instance.NetService.Type == NetGameType.Host)
             {
                 RunManager.Instance.NetService.Disconnect(NetError.QuitGameOver);
@@ -217,7 +214,8 @@ public static class QuickPlayAgainButtonPatch
             playAgainButton?.Disable();
             mainMenuButton.Disable();
 
-            var character = localPlayer.Character;
+            // Use the canonical ModelDb character, matching how saved runs reload characters.
+            var character = ModelDb.GetById<CharacterModel>(localPlayer.Character.Id);
             var ascension = runState.AscensionLevel;
             var gameMode = runState.GameMode;
 
@@ -228,7 +226,7 @@ public static class QuickPlayAgainButtonPatch
             RunManager.Instance.CleanUp();
 
             var seed = SeedHelper.GetRandomSeed();
-            var rng = new Rng((uint)StringHelper.GetDeterministicHashCode(seed));
+            var rng = new Rng(StringHelper.GetDeterministicHashCode(seed));
             var unlockState = SaveManager.Instance.GenerateUnlockStateFromProgress();
             var acts = ActModel.GetRandomList(rng, unlockState, isMultiplayer: false).ToList();
 
@@ -247,6 +245,10 @@ public static class QuickPlayAgainButtonPatch
         catch (Exception ex)
         {
             MainFile.Logger.Info($"Play Again failed: {ex}");
+        }
+        finally
+        {
+            _playAgainInProgress = false;
         }
     }
 
@@ -267,6 +269,7 @@ public static class QuickPlayAgainButtonPatch
 
         var mainMenuButton = screen.GetNode<NReturnToMainMenuButton>("%MainMenuButton");
         playAgainButton.Enable();
+        UnregisterHotkeysMethod?.Invoke(playAgainButton, null);
         playAgainButton.FocusNeighborRight = mainMenuButton.GetPath();
         mainMenuButton.FocusNeighborLeft = playAgainButton.GetPath();
     }
@@ -326,7 +329,7 @@ public static class QuickPlayAgainButtonPatch
                 return field;
             }
 
-            type = type.BaseType;
+            type = type.BaseType!;
         }
 
         return null;
