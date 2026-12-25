@@ -2,19 +2,21 @@ using System.Reflection;
 using Godot;
 using HarmonyLib;
 using MegaCrit.Sts2.addons.mega_text;
-using MegaCrit.Sts2.Core.Commands;
 using MegaCrit.Sts2.Core.Entities.Multiplayer;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Helpers;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Multiplayer.Game;
+using MegaCrit.Sts2.Core.Multiplayer.Game.Lobby;
 using MegaCrit.Sts2.Core.Nodes;
-using MegaCrit.Sts2.Core.Nodes.Audio;
 using MegaCrit.Sts2.Core.Nodes.GodotExtensions;
+using MegaCrit.Sts2.Core.Nodes.Screens.Blitz;
+using MegaCrit.Sts2.Core.Nodes.Screens.CharacterSelect;
+using MegaCrit.Sts2.Core.Nodes.Screens.CustomRun;
+using MegaCrit.Sts2.Core.Nodes.Screens.Dread;
 using MegaCrit.Sts2.Core.Nodes.Screens.GameOverScreen;
-using MegaCrit.Sts2.Core.Random;
+using MegaCrit.Sts2.Core.Nodes.Screens.MainMenu;
 using MegaCrit.Sts2.Core.Runs;
-using MegaCrit.Sts2.Core.Saves;
 
 namespace QuickPlayAgainButton.QuickPlayAgainButtonCode;
 
@@ -22,7 +24,6 @@ namespace QuickPlayAgainButton.QuickPlayAgainButtonCode;
 public static class QuickPlayAgainButtonPatch
 {
     private const string ButtonName = "PlayAgainButton";
-    private const string ConnectedMeta = "QuickPlayAgainConnected";
     private const float HorizontalOffset = 320f;
 
     // Exclude DuplicateFlags.Signals so we don't inherit the main menu button's click handler.
@@ -89,23 +90,6 @@ public static class QuickPlayAgainButtonPatch
         }
     }
 
-    // Hook OnRelease directly: duplicated nodes can fail to deliver Connect/Released reliably
-    // after recent Godot/game updates, while OnRelease still runs from OnReleaseHandler/ForceClick.
-    [HarmonyPatch(typeof(NClickableControl), "OnRelease")]
-    public static class ClickableReleasePatch
-    {
-        [HarmonyPostfix]
-        private static void HandlePlayAgainRelease(NClickableControl __instance)
-        {
-            if (__instance.Name != ButtonName || __instance is not NReturnToMainMenuButton)
-            {
-                return;
-            }
-
-            OnPlayAgainButtonReleased(__instance);
-        }
-    }
-
     private static NReturnToMainMenuButton EnsurePlayAgainButton(
         NReturnToMainMenuButton mainMenuButton,
         Control uiNode)
@@ -130,24 +114,12 @@ public static class QuickPlayAgainButtonPatch
             MainFile.Logger.Info("Added Play again button to game over screen");
         }
 
-        // Drop any Released connections copied from the main menu button; click handling is via Harmony.
-        ClearSignalConnections(playAgainButton, NClickableControl.SignalName.Released);
+        // Drop any managed handlers copied from the main menu button, then attach only ours.
         SetPrivateField(playAgainButton, "backing_Released", null);
+        playAgainButton.Released += OnPlayAgainButtonReleased;
         SetPrivateField(playAgainButton, "_isPressed", false);
-        playAgainButton.RemoveMeta(ConnectedMeta);
         UnregisterHotkeysMethod?.Invoke(playAgainButton, null);
         return playAgainButton;
-    }
-
-    private static void ClearSignalConnections(NClickableControl button, StringName signalName)
-    {
-        foreach (var connection in button.GetSignalConnectionList(signalName))
-        {
-            if (connection.TryGetValue("callable", out var callableVariant))
-            {
-                button.Disconnect(signalName, (Callable)callableVariant);
-            }
-        }
     }
 
     private static void AdjustButtonPairPosition(
@@ -204,43 +176,54 @@ public static class QuickPlayAgainButtonPatch
 
             _playAgainInProgress = true;
 
-            if (RunManager.Instance.NetService.Type == NetGameType.Host)
-            {
-                RunManager.Instance.NetService.Disconnect(NetError.QuitGameOver);
-            }
+            GetPlayAgainButton(screen)?.Disable();
+            screen.GetNode<NReturnToMainMenuButton>("%MainMenuButton").Disable();
 
-            var playAgainButton = GetPlayAgainButton(screen);
-            var mainMenuButton = screen.GetNode<NReturnToMainMenuButton>("%MainMenuButton");
-            playAgainButton?.Disable();
-            mainMenuButton.Disable();
-
-            // Use the canonical ModelDb character, matching how saved runs reload characters.
-            var character = ModelDb.GetById<CharacterModel>(localPlayer.Character.Id);
+            // Read everything off the run before leaving it; returning to the menu cleans it up.
+            var characterId = localPlayer.Character.Id;
             var ascension = runState.AscensionLevel;
             var gameMode = runState.GameMode;
+            var isCustomGame = runState.IsCustomGame;
+            var modifiers = runState.Modifiers.ToList();
 
-            NAudioManager.Instance?.StopMusic();
-            SfxCmd.Play(character.CharacterTransitionSfx);
-            await NGame.Instance!.Transition.FadeOut(0.8f, character.CharacterSelectTransitionPath);
+            await NGame.Instance!.ReturnToMainMenuAfterRun();
 
-            RunManager.Instance.CleanUp();
+            var mainMenu = NGame.Instance.MainMenu;
+            if (mainMenu == null)
+            {
+                MainFile.Logger.Info("Play Again: main menu was not available");
+                return;
+            }
 
-            var seed = SeedHelper.GetRandomSeed();
-            var rng = new Rng(StringHelper.GetDeterministicHashCode(seed));
-            var unlockState = SaveManager.Instance.GenerateUnlockStateFromProgress();
-            var acts = ActModel.GetRandomList(rng, unlockState, isMultiplayer: false).ToList();
+            // Open the singleplayer submenu first so Back behaves as if the player navigated here.
+            mainMenu.OpenSingleplayerSubmenu();
 
-            MainFile.Logger.Info(
-                $"Starting new run with {character.Id.Entry} at ascension {ascension} (seed: {seed})");
-
-            await NGame.Instance.StartNewSingleplayerRun(
-                character,
-                shouldSave: true,
-                acts,
-                Array.Empty<ModifierModel>(),
-                seed,
-                gameMode,
-                ascension);
+            if (isCustomGame)
+            {
+                OpenCustomRunScreen(mainMenu, characterId, gameMode, ascension, modifiers);
+            }
+            else if (gameMode == GameMode.Dread)
+            {
+                // The Dread screen preselects the last character (or rotation) by itself, and
+                // selecting over it would interrupt its win streak animation.
+                var dreadScreen = mainMenu.SubmenuStack.GetSubmenuType<NDreadScreen>();
+                dreadScreen.InitializeSingleplayer();
+                mainMenu.SubmenuStack.Push(dreadScreen);
+            }
+            else if (gameMode == GameMode.Blitz)
+            {
+                var blitzScreen = mainMenu.SubmenuStack.GetSubmenuType<NBlitzScreen>();
+                blitzScreen.InitializeSingleplayer();
+                mainMenu.SubmenuStack.Push(blitzScreen);
+                SelectCharacterAndAscension(blitzScreen, characterId, ascension);
+            }
+            else
+            {
+                var characterSelectScreen = mainMenu.SubmenuStack.GetSubmenuType<NCharacterSelectScreen>();
+                characterSelectScreen.InitializeSingleplayer();
+                mainMenu.SubmenuStack.Push(characterSelectScreen);
+                SelectCharacterAndAscension(characterSelectScreen, characterId, ascension);
+            }
         }
         catch (Exception ex)
         {
@@ -249,6 +232,40 @@ public static class QuickPlayAgainButtonPatch
         finally
         {
             _playAgainInProgress = false;
+        }
+    }
+
+    private static void OpenCustomRunScreen(
+        NMainMenu mainMenu,
+        ModelId characterId,
+        GameMode gameMode,
+        int ascension,
+        IReadOnlyList<ModifierModel> modifiers)
+    {
+        var customScreen = mainMenu.SubmenuStack.GetSubmenuType<NCustomRunScreen>();
+        customScreen.InitializeSingleplayer();
+        mainMenu.SubmenuStack.Push(customScreen);
+
+        // Game mode goes first, since changing it resets the ascension.
+        GetPrivateField<NCustomGameModeDropdown>(customScreen, "_gameModeDropdown")?.SetSelectedGameMode(gameMode);
+        GetPrivateField<NCustomRunModifiersList>(customScreen, "_modifiersList")?.SetTickedModifiers(modifiers);
+        SelectCharacterAndAscension(customScreen, characterId, ascension);
+    }
+
+    private static void SelectCharacterAndAscension(Node screen, ModelId characterId, int ascension)
+    {
+        var button = GetPrivateField<Control>(screen, "_charButtonContainer")?
+            .GetChildren()
+            .OfType<NCharacterSelectButton>()
+            .FirstOrDefault(b => !b.IsRandom && !b.IsLocked && b.Character.Id == characterId);
+        button?.Select();
+
+        // Selecting a character applies its saved ascension, so restore the run's afterwards.
+        var lobby = GetPrivateField<StartRunLobby>(screen, "_lobby");
+        if (lobby != null)
+        {
+            GetPrivateField<NAscensionPanel>(screen, "_ascensionPanel")?
+                .SetAscensionLevel(Math.Min(ascension, lobby.MaxAscension));
         }
     }
 

@@ -17,7 +17,6 @@ public static class MusicTogglePatch
     private const string ButtonName = "MusicToggleButton";
     private const string ConnectedMeta = "MusicToggleConnected";
     private const string GameOverMusic = "event:/temp/sfx/game_over";
-    private static float _storedVolume = 0.5f;
     private static bool _isBgmMuted;
     private static Control? _pauseMenuButtonContainer;
 
@@ -47,12 +46,9 @@ public static class MusicTogglePatch
         [HarmonyPostfix]
         private static void SyncMuteStateAndLabel(float volume)
         {
+            // Don't remember the volume here: this fires for every step of a slider drag,
+            // so dragging down to 0 would remember a nearly silent value.
             _isBgmMuted = volume <= 0f;
-            if (volume > 0f)
-            {
-                _storedVolume = volume;
-            }
-
             RefreshMusicToggleButtonLabel();
         }
     }
@@ -123,11 +119,9 @@ public static class MusicTogglePatch
 
     private static void SyncMuteStateFromSettings()
     {
-        _isBgmMuted = SaveManager.Instance.SettingsSave.VolumeBgm <= 0f;
-        if (!_isBgmMuted && _storedVolume <= 0f)
-        {
-            _storedVolume = SaveManager.Instance.SettingsSave.VolumeBgm;
-        }
+        var volume = SaveManager.Instance.SettingsSave.VolumeBgm;
+        _isBgmMuted = volume <= 0f;
+        VolumeStore.Remember(volume);
     }
 
     private static NPauseMenuButton EnsureMusicToggleButton(
@@ -178,14 +172,14 @@ public static class MusicTogglePatch
 
         if (currentVolume > 0f)
         {
-            _storedVolume = currentVolume;
+            VolumeStore.Remember(currentVolume);
             ApplyBgmVolume(0f);
-            MainFile.Logger.Info($"Muted background music (stored volume {_storedVolume:F2})");
+            MainFile.Logger.Info($"Muted background music (stored volume {VolumeStore.Volume:F2})");
         }
         else
         {
-            ApplyBgmVolume(_storedVolume);
-            MainFile.Logger.Info($"Restored background music to {_storedVolume:F2}");
+            ApplyBgmVolume(VolumeStore.Volume);
+            MainFile.Logger.Info($"Restored background music to {VolumeStore.Volume:F2}");
         }
 
         if (_.GetParent<Control>()?.GetNodeOrNull<NPauseMenuButton>(ButtonName) is { } button)
