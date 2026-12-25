@@ -6,6 +6,11 @@ alwaysApply: true
 
 https://github.com/Alchyr/ModTemplate-StS2/wiki
 
+# Build vs Workshop
+
+- **Build** (`dotnet build`) copies output to **both** the Steam game `mods\<Mod>\` folder (what the game loads for local testing) and the repo `<Mod>\content\` folder (the Workshop upload payload).
+- Workshop uploads are done manually by the user with MegaCrit's external ModUploader tool, which uploads `<Mod>\content\` per `workshop.json`. The agent never uploads.
+
 # ilspycmd
 
 This command is in the Cursor allowlist:
