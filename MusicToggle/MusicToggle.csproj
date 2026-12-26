@@ -68,7 +68,12 @@
     <Target Name="CopyToModsAndContentFoldersOnBuild" AfterTargets="PostBuildEvent">
         <Message Text="Copying .dll .pdb and .json to mods and content folders." Importance="high" />
         <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(ModsPath)$(MSBuildProjectName)/" />
-        <Copy SourceFiles="$(AssemblyName).json" DestinationFolder="$(ModsPath)$(MSBuildProjectName)/" />
+        <!-- The local copy is stamped 0.0.0 so that the Workshop copy wins whenever it's enabled. -->
+        <PropertyGroup>
+            <LocalManifest>$([System.IO.File]::ReadAllText('$(MSBuildProjectDirectory)/$(AssemblyName).json'))</LocalManifest>
+            <LocalManifest>$([System.Text.RegularExpressions.Regex]::Replace($(LocalManifest), '("version"\s*:\s*)"[^"]*"', '$1"0.0.0"'))</LocalManifest>
+        </PropertyGroup>
+        <WriteLinesToFile File="$(ModsPath)$(MSBuildProjectName)/$(AssemblyName).json" Lines="$([MSBuild]::Escape($(LocalManifest)))" Overwrite="true" />
         <Copy SourceFiles="$(TargetDir)$(TargetName).pdb" DestinationFolder="$(ModsPath)$(MSBuildProjectName)/" />
         <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(ContentOutputPath)" />
         <Copy SourceFiles="$(AssemblyName).json" DestinationFolder="$(ContentOutputPath)" />
