@@ -4,3 +4,6 @@ scripts/ModUploader-win-x64
 QuickPlayAgainButton old
 
 *.log
+
+# Build output; recreated by dotnet build
+*/content/
