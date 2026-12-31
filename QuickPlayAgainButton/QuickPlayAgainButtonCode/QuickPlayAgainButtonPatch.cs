@@ -148,8 +148,8 @@ public static class QuickPlayAgainButtonPatch
         var center = Reflect.Get<Vector2>(mainMenuButton, "_showPosition");
         var halfOffset = new Vector2(HorizontalOffset * 0.5f, 0f);
 
-        var playAgain = CreateButton(mainMenuButton, uiNode, PlayAgainName, "Play Again");
-        var characterSelect = CreateButton(mainMenuButton, uiNode, CharacterSelectName, "Character Select");
+        var playAgain = CreateButton(mainMenuButton, uiNode, PlayAgainName, Labels.PlayAgain);
+        var characterSelect = CreateButton(mainMenuButton, uiNode, CharacterSelectName, Labels.CharacterSelect);
 
         var playAgainPosition = center - halfOffset;
         var height = playAgain.Size.Y;
